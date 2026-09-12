@@ -31,6 +31,7 @@
 
 #include <vector>
 #include <memory>
+#include <unordered_map>
 
 #include "../clap/automation.h"
 
@@ -71,7 +72,11 @@ class ProcessAdapter
                        std::vector<clap_id> &gesturedParameters, bool enablePolyPressure,
                        bool supportsTuningNoteExpression);
   void process(Steinberg::Vst::ProcessData &data);
-  void flush();
+  // pendingParamChanges: host-driven changes that arrived via setParamNormalized() rather than through
+  // the sample-accurate inputParameterChanges queue process() handles - flushed to the CLAP plugin as
+  // synthetic CLAP_EVENT_PARAM_VALUE events alongside whatever the plugin itself has queued to say.
+  void flush(const std::unordered_map<Steinberg::Vst::ParamID, Steinberg::Vst::ParamValue>
+                &pendingParamChanges = {});
   void processOutputParams(Steinberg::Vst::ProcessData &data);
   void activateAudioBus(Steinberg::Vst::BusDirection dir, Steinberg::int32 index,
                         Steinberg::TBool state);

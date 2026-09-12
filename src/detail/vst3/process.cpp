@@ -151,13 +151,42 @@ inline clap_sectime doubleToSecTime(double t)
   return round(t * CLAP_SECTIME_FACTOR);
 }
 
-void ProcessAdapter::flush()
+void ProcessAdapter::flush(
+    const std::unordered_map<Vst::ParamID, Vst::ParamValue> &pendingParamChanges)
 {
   // minimal processing if _ext_params is existent
   if (_ext_params)
   {
     _events.clear();
     _eventindices.clear();
+
+    // host automation delivered via setParamNormalized() (rather than through the sample-accurate
+    // inputParameterChanges queue process() handles) has no other way to reach the CLAP plugin - build
+    // the same kind of CLAP_EVENT_PARAM_VALUE process() would have, for each pending change.
+    for (auto &[tag, value] : pendingParamChanges)
+    {
+      auto param = (Vst3Parameter *)parameters->getParameter(tag);
+      if (!param || param->isMidi) continue;
+
+      clap_multi_event_t n;
+      n.param.header.type = CLAP_EVENT_PARAM_VALUE;
+      n.param.header.flags = 0;
+      n.param.header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+      n.param.header.time = 0;
+      n.param.header.size = sizeof(clap_event_param_value);
+      n.param.param_id = param->id;
+      n.param.cookie = param->cookie;
+
+      // nothing note specific
+      n.param.note_id = -1;  // always global
+      n.param.port_index = -1;
+      n.param.channel = -1;
+      n.param.key = -1;
+
+      n.param.value = param->asClapValue(value);
+      _eventindices.push_back(_events.size());
+      _events.push_back(n);
+    }
 
     // sortEventIndices(); call only if there would be any input event
     _ext_params->flush(_plugin, _processData.in_events, _processData.out_events);

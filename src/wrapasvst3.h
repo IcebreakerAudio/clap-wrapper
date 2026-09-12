@@ -45,6 +45,7 @@
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <unordered_map>
 
 using namespace Steinberg;
 
@@ -173,6 +174,10 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 
   // from IEditController
   tresult PLUGIN_API setComponentHandler(Vst::IComponentHandler *handler) override;
+  // A host may drive automation through here instead of process()'s sample-accurate queue - e.g.
+  // editing an automation lane while stopped. The base class only caches the value; this override
+  // also routes it to the CLAP plugin. \see _pendingHostParamChanges
+  tresult PLUGIN_API setParamNormalized(Vst::ParamID tag, Vst::ParamValue value) override;
 
   //----from IEditControllerEx1--------------------------------
   tresult PLUGIN_API setComponentState(IBStream * /*state*/) override;
@@ -417,6 +422,11 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   // (used by both setState and param_rescan)
   void syncParameterValuesFromClap();
 
+  // Delivers a pending setParamNormalized() change to the CLAP plugin. Normally left to onIdle(), but
+  // setState()/getState() call it synchronously first so a save/restore is never raced by a stale
+  // pending change. [main-thread] -- does not take _mainThreadLock itself; every caller already holds it.
+  void flushPendingHostParamChanges();
+
   Clap::Library *_library = nullptr;
   int _libraryIndex = 0;
   std::shared_ptr<Clap::Plugin> _plugin;
@@ -438,6 +448,10 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   std::mutex _processingLock;
   std::atomic_bool _requestedFlush = false;
   ClapWrapper::detail::shared::SpinLock _processOrFlushLock;
+
+  // Host-driven changes from setParamNormalized(), drained by flushPendingHostParamChanges().
+  std::mutex _pendingHostParamChangesMutex;
+  std::unordered_map<Vst::ParamID, Vst::ParamValue> _pendingHostParamChanges;
 
   std::atomic_bool _requestUICallback = false;
   std::atomic_bool _requestRestart = false;

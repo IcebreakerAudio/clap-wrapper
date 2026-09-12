@@ -22,6 +22,7 @@
 #include "detail/vst3/process.h"
 #include "detail/vst3/parameter.h"
 #include "detail/clap/fsutil.h"
+#include <algorithm>
 #include <locale>
 #include <sstream>
 
@@ -288,6 +289,10 @@ tresult PLUGIN_API ClapAsVst3::setState(IBStream *state)
   // plug-in's idle. \see _mainThreadLock
   std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
   auto raise = _plugin->AlwaysMainThread();
+
+  // Flush first so load() below is always the last writer, not a stale pending change from before.
+  flushPendingHostParamChanges();
+
   // a plugin may request a value rescan from within load(), which syncs the values for us
   _paramValuesSyncedDuringLoad = false;
 
@@ -323,11 +328,45 @@ void ClapAsVst3::syncParameterValuesFromClap()
   }
 }
 
+void ClapAsVst3::flushPendingHostParamChanges()
+{
+  // [main-thread] -- every caller (onIdle/setState/getState) already holds _mainThreadLock.
+  if (!_requestedFlush.exchange(false)) return;
+
+  std::unordered_map<Vst::ParamID, Vst::ParamValue> pendingParamChanges;
+  {
+    std::lock_guard<std::mutex> pendingLock(_pendingHostParamChangesMutex);
+    pendingParamChanges.swap(_pendingHostParamChanges);
+  }
+
+  // Built and reserved here, before the locks below, so process() never spins on _processOrFlushLock
+  // while this allocates.
+  Clap::ProcessAdapter pa;
+  pa.setupProcessing(_plugin->_plugin, _plugin->_ext._params, audioInputs, audioOutputs, 0, 0, 0,
+                     this->parameters, componentHandler, this, _gesturedparameters, false, false);
+
+  // Lock against ::process with a spin lock
+  ClapWrapper::detail::shared::SpinLockGuard everLock(_processOrFlushLock);
+  // Lock against setProcess with a mutex
+  std::lock_guard lock(_processingLock);
+
+  if (!_processing || !_processEverCalled || !pendingParamChanges.empty())
+  {
+    // process()'s own event queue can't carry this, so it must be delivered here too, even while active.
+    auto thisFn = _plugin->AlwaysAudioThread();  // just to pacify the clap-helper
+    pa.flush(pendingParamChanges);
+  }
+}
+
 tresult PLUGIN_API ClapAsVst3::getState(IBStream *state)
 {
   // [main-thread] -- must not run while the Linux helper thread is inside this
   // plug-in's idle. \see _mainThreadLock
   std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
+
+  // Flush first so save() below reads the latest value, not one still waiting for onIdle().
+  flushPendingHostParamChanges();
+
   return (_plugin->save(CLAPVST3StreamAdapter(state)) ? Steinberg::kResultOk : Steinberg::kResultFalse);
 }
 
@@ -708,6 +747,39 @@ tresult PLUGIN_API ClapAsVst3::setComponentHandler(Vst::IComponentHandler *handl
     this->componentHandler->queryInterface(Vst::IComponentHandler3::iid, (void **)&componentHandler3);
   }
 
+  return result;
+}
+
+//-----------------------------------------------------------------------------
+
+tresult PLUGIN_API ClapAsVst3::setParamNormalized(Vst::ParamID tag, Vst::ParamValue value)
+{
+  // [main-thread] -- must not run while the Linux helper thread is inside this
+  // plug-in's idle. \see _mainThreadLock
+  std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
+
+  auto result = SingleComponentEffect::setParamNormalized(tag, value);
+  if (result == kResultTrue)
+  {
+    // _gesturedparameters is also mutated by process() on the audio thread, so read it under the same
+    // lock that serializes against that, rather than risk a torn read here.
+    bool isGestured = false;
+    {
+      ClapWrapper::detail::shared::SpinLockGuard everLock(_processOrFlushLock);
+      isGestured = std::find(_gesturedparameters.begin(), _gesturedparameters.end(), tag) !=
+                  _gesturedparameters.end();
+    }
+
+    // don't let a host echo of our own live UI drag fight the gesture in progress
+    if (!isGestured)
+    {
+      {
+        std::lock_guard<std::mutex> pendingLock(_pendingHostParamChangesMutex);
+        _pendingHostParamChanges[tag] = value;
+      }
+      _requestedFlush = true;
+    }
+  }
   return result;
 }
 
@@ -1790,25 +1862,7 @@ void ClapAsVst3::onIdle()
     }
   }
 
-  if (_requestedFlush)
-  {
-    // Lock against ::process with a spin lock
-    ClapWrapper::detail::shared::SpinLockGuard everLock(_processOrFlushLock);
-    // Lock against setProcess with a mutex
-    std::lock_guard lock(_processingLock);
-
-    _requestedFlush = false;
-    if (!_processing || !_processEverCalled)
-    {
-      // setup a ProcessAdapter just for flush with no audio
-      Clap::ProcessAdapter pa;
-      pa.setupProcessing(_plugin->_plugin, _plugin->_ext._params, audioInputs, audioOutputs, 0, 0, 0,
-                         this->parameters, componentHandler, this, _gesturedparameters, false, false);
-      auto thisFn = _plugin->AlwaysAudioThread();  // just to pacify the clap-helper
-
-      pa.flush();
-    }
-  }
+  flushPendingHostParamChanges();
 
   if (_requestUICallback)
   {
