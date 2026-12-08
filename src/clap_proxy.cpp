@@ -145,6 +145,10 @@ static bool track_info_get(const clap_host_t *host, clap_track_info_t *info)
 
 const clap_host_track_info trackinfo = {track_info_get};
 
+const clap_wrapper_host_information_t wrapper_host_information = {
+    [](const clap_host_t *host) -> const char * { return self(host)->wrapper_flavor(); },
+    [](const clap_host_t *host) -> const char * { return self(host)->underlying_host_name(); }};
+
 const clap_host_preset_load_t preset_load = {
     /* on_error */
     [](const clap_host_t *host, uint32_t location_kind, const char *location, const char *load_key,
@@ -163,7 +167,7 @@ std::shared_ptr<Plugin> Plugin::createInstance(const clap_plugin_factory *factor
   auto instance = factory->create_plugin(factory, plug->getClapHostInterface(), id.c_str());
   if (instance)
   {
-    plug->connectClap(instance);
+    if (!plug->connectClap(instance)) return nullptr;
   }
   else
   {
@@ -190,7 +194,7 @@ std::shared_ptr<Plugin> Plugin::createInstance(Clap::Library &library, size_t in
         library._pluginFactory, plug->getClapHostInterface(), library.plugins[index]->id);
     if (instance)
     {
-      plug->connectClap(instance);
+      if (!plug->connectClap(instance)) return nullptr;
     }
     else
     {
@@ -222,7 +226,7 @@ void getExtension(const clap_plugin_t *plugin, T &ref, const char *name)
   ref = static_cast<T>(plugin->get_extension(plugin, name));
 }
 
-void Plugin::connectClap(const clap_plugin_t *clap)
+bool Plugin::connectClap(const clap_plugin_t *clap)
 {
   _plugin = clap;
 
@@ -231,7 +235,7 @@ void Plugin::connectClap(const clap_plugin_t *clap)
   {
     _plugin->destroy(_plugin);
     _plugin = nullptr;
-    return;
+    return false;
   }
 
   // if successful, query the extensions the wrapper might want to use
@@ -241,6 +245,10 @@ void Plugin::connectClap(const clap_plugin_t *clap)
   getExtension(_plugin, _ext._configurable_audio_ports, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS);
   if (!_ext._configurable_audio_ports)
     getExtension(_plugin, _ext._configurable_audio_ports, CLAP_EXT_CONFIGURABLE_AUDIO_PORTS_COMPAT);
+  getExtension(_plugin, _ext._surround, CLAP_EXT_SURROUND);
+  if (!_ext._surround) getExtension(_plugin, _ext._surround, CLAP_EXT_SURROUND_COMPAT);
+  getExtension(_plugin, _ext._ambisonic, CLAP_EXT_AMBISONIC);
+  if (!_ext._ambisonic) getExtension(_plugin, _ext._ambisonic, CLAP_EXT_AMBISONIC_COMPAT);
   getExtension(_plugin, _ext._audio_ports_activation, CLAP_EXT_AUDIO_PORTS_ACTIVATION);
   if (!_ext._audio_ports_activation)
     getExtension(_plugin, _ext._audio_ports_activation, CLAP_EXT_AUDIO_PORTS_ACTIVATION_COMPAT);
@@ -264,6 +272,7 @@ void Plugin::connectClap(const clap_plugin_t *clap)
   getExtension(_plugin, _ext._preset_load, CLAP_EXT_PRESET_LOAD);
   if (!_ext._preset_load) getExtension(_plugin, _ext._preset_load, CLAP_EXT_PRESET_LOAD_COMPAT);
   getExtension(_plugin, _ext._auv2_param_ordering, CLAP_PLUGIN_AUV2_PARAM_ORDERING);
+  getExtension(_plugin, _ext._standalone_features, CLAP_WRAPPER_STANDALONE_FEATURES);
 
 #if LIN
   getExtension(_plugin, _ext._posixfd, CLAP_EXT_POSIX_FD_SUPPORT);
@@ -293,6 +302,7 @@ void Plugin::connectClap(const clap_plugin_t *clap)
       _ext._gui = nullptr;
     }
   }
+  return true;
 }
 
 Plugin::~Plugin()
@@ -574,7 +584,7 @@ void Plugin::param_request_flush()
 
 // Query an extension.
 // [thread-safe]
-const void *Plugin::clapExtension(const clap_host * /*host*/, const char *extension)
+const void *Plugin::clapExtension(const clap_host *host, const char *extension)
 {
   // TODO: add 'audio-ports' host-side extension
   if (!strcmp(extension, CLAP_EXT_LOG)) return &HostExt::log;
@@ -589,6 +599,9 @@ const void *Plugin::clapExtension(const clap_host * /*host*/, const char *extens
   if (!strcmp(extension, CLAP_EXT_CONTEXT_MENU)) return &HostExt::context_menu;
   if (!strcmp(extension, CLAP_EXT_PRESET_LOAD) || !strcmp(extension, CLAP_EXT_PRESET_LOAD_COMPAT))
     return &HostExt::preset_load;
+  if (!strcmp(extension, CLAP_WRAPPER_HOST_INFORMATION)) return &HostExt::wrapper_host_information;
+  if (!strcmp(extension, CLAP_WRAPPER_STANDALONE_FEATURES))
+    return HostExt::self(host)->standalone_features();
 
 #if LIN
   if (!strcmp(extension, CLAP_EXT_POSIX_FD_SUPPORT)) return &HostExt::hostposixfd;

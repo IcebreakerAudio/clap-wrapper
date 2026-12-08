@@ -1,10 +1,13 @@
 #include "generated_entrypoints.hxx"
 #include "detail/auv2/process.h"
+#include "detail/ara/araaudiounit.h"
 #include <set>
 #include <limits>
 #include <cassert>
+#include <cstring>
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <Block.h>
 
 extern bool fillAudioUnitCocoaView(AudioUnitCocoaViewInfo *viewInfo, std::shared_ptr<Clap::Plugin>);
@@ -158,37 +161,54 @@ WrapAsAUV2::WrapAsAUV2(const std::string &clapname, const std::string &clapid, i
   , _os_attached([this] { os::attach(this); }, [this] { os::detach(this); })
 {
   _uiIsOpened = false;
-  if (!_desc)
-  {
-    if (initializeClapDesc())
-    {
-      std::cout << "[clap-wrapper] auv2: Initialized '" << _desc->id << "' / '" << _desc->name << "' / '"
-                << _desc->version << "'" << std::endl;
-      /*
-       * ToDo: Stand up the host, create the plugin instance here
-       */
+  // Fail the AudioComponent open before the SDK publishes an unusable unit.
+  ausdk::ThrowExceptionIf(!initializeClapDesc(), kAudioUnitErr_FailedInitialization);
 
-      // pffffrzz();  // <- enable this to have a hook to attach a debugger
-      _plugin = Clap::Plugin::createInstance(_library._pluginFactory, _desc->id, this);
-      if (_plugin)
-      {
-        _plugin->initialize();
-        _os_attached.on();
-      }
-      else
-      {
-        std::cout << "[clap-wrapper] ERROR: the clap did not create an instance with id " << _desc->id
-                  << std::endl;
-        // this will exit in WrapAsAUV2::Initialize() with an error
-        // if this happens, the wrapper or the clap plugin has a real bug
-        _desc = nullptr;
-      }
-    }
-  }
+  // pffffrzz();  // <- enable this to have a hook to attach a debugger
+  _underlying_hostname = os::getHostAppName();
+  _plugin = Clap::Plugin::createInstance(_library._pluginFactory, _desc->id, this);
+  ausdk::ThrowExceptionIf(!_plugin || !_plugin->initialize(), kAudioUnitErr_FailedInitialization);
+  std::cout << "[clap-wrapper] auv2: Initialized '" << _desc->id << "' / '" << _desc->name << "' / '"
+            << _desc->version << "'" << std::endl;
+
+  // Logic may initialize an AU on a worker while its editor and idle timer run.
+  // The SDK holds this lock across its complete non-realtime dispatch, including
+  // changes to AUBase::IsInitialized() before and after the virtual callbacks.
+  SetMutex(_mainThreadMutex.get());
 }
 
 WrapAsAUV2::~WrapAsAUV2()
 {
+  // An editor still open goes first: it is AppKit's, and removing its view on
+  // another thread throws there. A host may dispose of an instance from another
+  // thread (an out-of-process AU host does when its application quits), so the
+  // editor is destroyed on the main thread, before the lock below: the view
+  // takes the lock on the main thread, and waiting for the main thread while
+  // holding it could deadlock.
+  const auto destroyOpenUI = [this]
+  {
+    if (_uiIsOpened && _uiconn._canary)
+    {
+      *_uiconn._canary = 0;       // notify the view
+      _uiconn._canary = nullptr;  // disable the canary reference
+
+      // close destroy the gui ourselves
+      _plugin->_ext._gui->destroy(_plugin->_plugin);
+      _uiconn._window = nullptr;
+      _uiIsOpened = false;
+    }
+  };
+  if (_plugin && !auv2shared_mm_is_main_thread())
+  {
+    auv2shared_mm_run_on_main_thread(
+        [&]
+        {
+          const ausdk::AUEntryGuard uiGuard(_mainThreadMutex.get());
+          destroyOpenUI();
+        });
+  }
+
+  const std::lock_guard<ausdk::AUMutex> mainThreadGuard(*_mainThreadMutex);
   // The index outlives this instance (it is cached per module) and its crawl
   // thread holds our callback, so it has to be dropped before anything else.
   if (_presetIndex && _presetIndexToken)
@@ -207,24 +227,14 @@ WrapAsAUV2::~WrapAsAUV2()
 #endif
   if (_plugin)
   {
-    if (_uiIsOpened && _uiconn._canary)
-    {
-      *_uiconn._canary = 0;       // notify the view
-      _uiconn._canary = nullptr;  // disable the canary reference
-
-      // close destroy the gui ourselves
-      _plugin->_ext._gui->destroy(_plugin->_plugin);
-      _uiIsOpened = false;
-    }
+    destroyOpenUI();
 
     _os_attached.off();
     _plugin->terminate();
     _plugin.reset();
   }
-  if (_current_program_name)
-  {
-    CFRelease(_current_program_name);
-  }
+  // AUBase must not retain a pointer to a member-owned lock during base destruction.
+  SetMutex(nullptr);
 }
 
 // the very very reduced state machine
@@ -244,10 +254,9 @@ OSStatus WrapAsAUV2::Initialize()
   auto guarantee_mainthread = _plugin->AlwaysMainThread();
   if (!activateCLAP())
   {
-    // The host settled on a main-bus format pair the plugin does not accept
-    // (see activateCLAP). Refuse the initialization rather than render with
-    // buffers sized differently from the plugin's ports.
-    return kAudioUnitErr_FormatNotSupported;
+    // A rejected configuration or lifecycle call leaves the CLAP deactivated.
+    // Report the failure so the host does not render an unavailable processor.
+    return kAudioUnitErr_FailedInitialization;
   }
 
 #if 0
@@ -360,10 +369,13 @@ void WrapAsAUV2::rebuildPresetCache() const
     return;
   }
 
-  // Only a completed crawl is worth caching. A host asking during one - AU
-  // asks early - would otherwise pin whatever partial list existed at that
-  // moment, and an empty one would stay empty until the completion tick.
-  _presetCacheBuilt = _presetIndex->isComplete();
+  // Only a completed crawl is publishable, so stay empty until there is one:
+  // the index sorts itself when the crawl finishes, so a host that read a
+  // partial list - AU asks early - would show names against numbers that
+  // resolve to other presets once the sort lands. The completion tick rebuilds
+  // and notifies the host.
+  if (!_presetIndex->isComplete()) return;
+  _presetCacheBuilt = true;
 
   const auto presets = _presetIndex->presets();
   _presetCache.reserve(presets.size());
@@ -666,14 +678,56 @@ OSStatus WrapAsAUV2::GetParameterList(AudioUnitScope inScope, AudioUnitParameter
 
 void WrapAsAUV2::param_rescan(clap_param_rescan_flags flags)
 {
+  // A plugin may ask for a rescan from its own init(), which runs inside
+  // Clap::Plugin::createInstance - before _plugin has been assigned. There is
+  // nothing to rescan yet: the parameters are set up as soon as
+  // createInstance returns.
+  if (!_plugin) return;
+  const bool wasBypassed = _isBypassed;
+
   // Re-call setup parameters which will just reset info if the param exists
   setupParameters(_plugin->_plugin, _plugin->_ext._params);
 
-  // if ( flags & CLAP_PARAM_RESCAN_ALL) // TODO: check out how differentiated we can do this
+  // Only the values changed (a preset the plugin loaded itself, say): the list
+  // and the infos are the ones the host has, so a new ParameterList, ParameterInfo
+  // and ClassInfo are the wrong news. Logic Pro takes its time over each of them:
+  // a few presets stepped through in the plugin's UI backed its UI up by seconds.
+  // What the host needs is a value change per parameter; setupParameters() has
+  // already stored the new values. (Whether the state is dirty is mark_dirty's
+  // to say, not a rescan's.)
+  if ((flags & (CLAP_PARAM_RESCAN_ALL | CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_TEXT)) == 0)
+  {
+    std::vector<AudioUnitParameterID> ids;
+    {
+      std::lock_guard<std::mutex> guard(_paramTreeMutex);
+      ids = _orderedParameterList;
+    }
+    for (auto id : ids)
+    {
+      AudioUnitEvent myEvent;
+      myEvent.mEventType = kAudioUnitEvent_ParameterValueChange;
+      myEvent.mArgument.mParameter.mAudioUnit = GetComponentInstance();
+      myEvent.mArgument.mParameter.mParameterID = id;
+      myEvent.mArgument.mParameter.mScope = kAudioUnitScope_Global;
+      myEvent.mArgument.mParameter.mElement = 0;
+      AUEventListenerNotify(NULL, NULL, &myEvent);
+    }
+    if (_isBypassed != wasBypassed)
+      PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+    return;
+  }
+
   {
     PropertyChanged(kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0);
     PropertyChanged(kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, 0);
     PropertyChanged(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0);
+
+    // setupParameters() re-reads the bypass parameter's value and may have
+    // flipped _isBypassed with it (a plugin that restored a bypassed state and
+    // rescanned, say). Announced here rather than through _bypassChanged:
+    // param_rescan is [main-thread], which is where a property change belongs.
+    if (_isBypassed != wasBypassed)
+      PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
     return;
   }
 
@@ -772,18 +826,60 @@ OSStatus WrapAsAUV2::SetParameter(AudioUnitParameterID inID, AudioUnitScope inSc
       // this from ScheduleParameter(), i.e. on the render thread but outside the
       // render, so without this the queue would have two writers.
       ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+      auto &param = p->second.get()->info();
       if (_processAdapter)
       {
-        auto &param = p->second.get()->info();
         _processAdapter->addParameterEvent(param, inValue, inBufferOffsetInFrames);
+      }
+      else if (auto *flushAdapter = ensureFlushAdapter())
+      {
+        // The CLAP is deactivated, so there is no process adapter -- but the
+        // value is no less real for that. A host restoring a project sets
+        // kAudioUnitProperty_BypassEffect (which lands here through
+        // SetBypassEffect) and parameter values on the unit *before* it calls
+        // Initialize, and nothing re-syncs the AU element values into the
+        // plugin afterwards; dropped here, the value is gone for good, with
+        // the host UI showing a state the plugin is not in. clap/ext/params.h
+        // has exactly this case covered: flush() is [main-thread] while the
+        // plugin is inactive. So the event goes to the adapter the
+        // deactivated-state flush uses, and is handed over on the next idle
+        // tick or at activation, whichever comes first (see activateCLAP()).
+        flushAdapter->addParameterEvent(param, inValue, inBufferOffsetInFrames);
       }
     }
 
     // Nothing may ever render this: on an idle track process() is not coming,
-    // and then onIdle() is the only thing that will hand it to the plugin.
+    // and on a deactivated plugin it cannot come; either way onIdle() is the
+    // only thing that will hand it to the plugin.
     _requestedFlush = true;
+
+    // A host writing the bypass *parameter* - an automation lane, a generic
+    // view, a preset - has moved the bypass, and until now the property knew
+    // nothing about it: GetProperty(kAudioUnitProperty_BypassEffect) went on
+    // reporting the state before the write, and the host's own bypass button
+    // with it. No recursion: SetBypassEffect() sets _isBypassed before it
+    // calls this, so its own write is not a change and is not announced.
+    noteBypassParameterValue(inID, inValue);
   }
   return AUBase::SetParameter(inID, inScope, inElement, inValue, inBufferOffsetInFrames);
+}
+
+void WrapAsAUV2::noteBypassParameterValue(clap_id id, double value)
+{
+  if (id != _bypassParamID || _bypassParamID == CLAP_INVALID_ID) return;
+
+  // The midpoint, the same test setupParameters() uses. The info lookup is
+  // skipped: this runs on the audio thread and the parameter tree is rebuilt
+  // under a mutex on the main one. Every bypass parameter is a two-state
+  // control and the wrapper already relies on min/max being its two states
+  // (SetBypassEffect writes exactly those), so 0.5 of the declared range is
+  // knowable without reading the tree - and 0.5 is that for the 0..1 range
+  // every CLAP bypass has.
+  const bool bypassed = value >= 0.5;
+  if (bypassed == _isBypassed) return;
+
+  _isBypassed = bypassed;
+  _bypassChanged.store(true);
 }
 
 void WrapAsAUV2::SetBypassEffect(bool bypass)
@@ -808,6 +904,31 @@ void WrapAsAUV2::SetBypassEffect(bool bypass)
     {
       SetParameter(_bypassParamID, kAudioUnitScope_Global, 0, *value, 0);
     }
+  }
+}
+
+// as vst3 does for kOffline and auv3 for renderingOffline; logic sets it around a bounce
+void WrapAsAUV2::applyRenderMode()
+{
+  if (!_plugin || !_plugin->_ext._render) return;
+
+  auto *render = _plugin->_ext._render;
+  auto *plugin = _plugin->_plugin;
+
+  // render.set is [main-thread], and a host sets the property from wherever it is
+  auto guarantee_mainthread = _plugin->AlwaysMainThread();
+
+  auto mode = _offlineRender ? CLAP_RENDER_OFFLINE : CLAP_RENDER_REALTIME;
+  if (mode == CLAP_RENDER_OFFLINE && render->has_hard_realtime_requirement(plugin))
+  {
+    // the property cannot be refused, so the plugin simply stays in real time
+    LOGDETAIL("[clap-wrapper] auv2: hard realtime requirement, staying in realtime render");
+    mode = CLAP_RENDER_REALTIME;
+  }
+
+  if (!render->set(plugin, mode))
+  {
+    LOGDETAIL("[clap-wrapper] auv2: plugin refused render mode {}", (int)mode);
   }
 }
 
@@ -859,7 +980,18 @@ void WrapAsAUV2::Cleanup()
 {
   LOGINFO("[clap-wrapper] Cleaning up Plugin");
   auto guarantee_mainthread = _plugin->AlwaysMainThread();
-  if (this->_uiIsOpened)
+  // The editor is AppKit's, so it is destroyed here on the main thread only. A
+  // host may uninitialize from another thread (an out-of-process AU host does
+  // when its application quits); removing the view there throws in AppKit. Nor
+  // can this wait for the main thread: the SDK holds _mainThreadMutex across
+  // this call and the view takes it there. The editor stays open - a plugin
+  // that is not active may keep its GUI - until its view goes or the instance
+  // is destroyed, which both close it on the main thread.
+  if (this->_uiIsOpened && !auv2shared_mm_is_main_thread())
+  {
+    LOGINFO("[clap-wrapper] UI still open, uninitialized off the main thread: left to its view");
+  }
+  else if (this->_uiIsOpened)
   {
     LOGINFO("[clap-wrapper] !! UI still open, destroying UI and disconnecting view");
     if (_uiconn._canary)
@@ -869,7 +1001,6 @@ void WrapAsAUV2::Cleanup()
       if (_plugin->_plugin && _plugin->_ext._gui)
       {
         this->_uiconn._destroyWindow();
-        this->_plugin->_ext._gui->destroy(_plugin->_plugin);
       }
     }
   }
@@ -926,6 +1057,19 @@ OSStatus WrapAsAUV2::GetPropertyInfo(AudioUnitPropertyID inID, AudioUnitScope in
         break;
       case kAudioUnitProperty_BypassEffect:
         // case kAudioUnitProperty_InPlaceProcessing:
+        //
+        // Only when the plugin can actually do it. Render() has no bypass
+        // branch - the CLAP is processed whatever the property says - so the
+        // whole of the wrapper's bypass is SetBypassEffect() writing the
+        // plugin's bypass parameter. A CLAP that declares none cannot be
+        // bypassed at all, and advertising the property anyway leaves the host
+        // showing a bypassed effect that is still processing. Refusing it
+        // sends the host to its own way of bypassing an insert.
+        if (_bypassParamID == CLAP_INVALID_ID) return kAudioUnitErr_InvalidProperty;
+        outWritable = true;
+        outDataSize = sizeof(UInt32);
+        return noErr;
+      case kAudioUnitProperty_OfflineRender:
         outWritable = true;
         outDataSize = sizeof(UInt32);
         return noErr;
@@ -941,6 +1085,24 @@ OSStatus WrapAsAUV2::GetPropertyInfo(AudioUnitPropertyID inID, AudioUnitScope in
         outDataSize = sizeof(UInt32);
         return noErr;
         break;
+
+      // ARA is only advertised when the CLAP has the ARA extension
+      case kAudioUnitProperty_ARAFactory:
+        if (!_plugin || !_plugin->_ext._ara) return kAudioUnitErr_InvalidProperty;
+        outWritable = false;
+        outDataSize = sizeof(ARAAudioUnitFactory);
+        return noErr;
+      case kAudioUnitProperty_ARAPlugInExtensionBindingWithRoles:
+        if (!_plugin || !_plugin->_ext._ara) return kAudioUnitErr_InvalidProperty;
+        outWritable = false;
+        outDataSize = sizeof(ARAAudioUnitPlugInExtensionBinding);
+        return noErr;
+      case kAudioUnitProperty_ARAPlugInExtensionBinding:
+        if (!_plugin || !_plugin->_ext._ara) return kAudioUnitErr_InvalidProperty;
+        outWritable = false;
+        // ARA 1 hosts pass the struct without the role fields
+        outDataSize = offsetof(ARAAudioUnitPlugInExtensionBinding, knownRoles);
+        return noErr;
 
       case kAudioUnitProperty_CocoaUI:
         if (!_plugin->_ext._gui) return kAudioUnitErr_InvalidProperty;
@@ -1028,13 +1190,18 @@ OSStatus WrapAsAUV2::GetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         // return  GetInstrumentCount(*static_cast<UInt32*>(outData));
 
       case kAudioUnitProperty_BypassEffect:
+        LOGDETAIL("[clap-wrapper] auv2: host read BypassEffect={}", IsBypassEffect() ? 1 : 0);
         *static_cast<UInt32 *>(outData) = (IsBypassEffect() ? 1 : 0);  // NOLINT
+        return noErr;
+      case kAudioUnitProperty_OfflineRender:
+        *static_cast<UInt32 *>(outData) = (_offlineRender ? 1 : 0);
         return noErr;
         //    case kAudioUnitProperty_InPlaceProcessing:
         //      *static_cast<UInt32*>(outData) = (mProcessesInPlace ? 1 : 0); // NOLINT
         //      return noErr;
       case kAudioUnitProperty_ClapWrapper_UIConnection_id:
         _uiconn._plugin = _plugin.get();
+        _uiconn._mainThreadMutex = _mainThreadMutex;
         _uiconn._window = nullptr;
         _uiconn._registerWindow = [this](auto *x, auto *y)
         {
@@ -1051,6 +1218,9 @@ OSStatus WrapAsAUV2::GetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
           // this must exist
           _plugin->_ext._gui->destroy(_plugin->_plugin);
 
+          // Nothing may message the view after this point: onIdle() services
+          // parked resize requests through it, and the view is on its way out.
+          this->_uiconn._window = nullptr;
           this->_uiIsOpened = false;
           if (this->_uiconn._canary)
           {
@@ -1059,6 +1229,40 @@ OSStatus WrapAsAUV2::GetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         };
         *static_cast<ui_connection *>(outData) = _uiconn;
         return noErr;
+
+      // ARA: the host passes the struct in with the magic number set and reads the result
+      // from the same struct (like AudioUnitParameterStringFromValue)
+      case kAudioUnitProperty_ARAFactory:
+      {
+        if (!_plugin || !_plugin->_ext._ara) return kAudioUnitErr_InvalidProperty;
+        auto *p = static_cast<ARAAudioUnitFactory *>(outData);
+        if (p->inOutMagicNumber != kARAAudioUnitMagic) return kAudioUnitErr_InvalidPropertyValue;
+        auto guarantee_mainthread = _plugin->AlwaysMainThread();
+        p->outFactory = _plugin->_ext._ara->get_factory(_plugin->_plugin);
+        if (!p->outFactory) return kAudioUnitErr_InvalidProperty;
+        return noErr;
+      }
+      case kAudioUnitProperty_ARAPlugInExtensionBindingWithRoles:
+      case kAudioUnitProperty_ARAPlugInExtensionBinding:
+      {
+        if (!_plugin || !_plugin->_ext._ara) return kAudioUnitErr_InvalidProperty;
+        auto *p = static_cast<ARAAudioUnitPlugInExtensionBinding *>(outData);
+        if (p->inOutMagicNumber != kARAAudioUnitMagic) return kAudioUnitErr_InvalidPropertyValue;
+        // binding is allowed once, before the unit is initialized - also when the plugin
+        // refused the first attempt, the CLAP has been called already
+        if (IsInitialized() || _araBound) return kAudioUnitErr_Initialized;
+        _araBound = true;
+        // the ARA 1 struct has no role fields, ARA 1 hosts use all three roles
+        constexpr ARAPlugInInstanceRoleFlags allRoles =
+            kARAPlaybackRendererRole | kARAEditorRendererRole | kARAEditorViewRole;
+        const bool withRoles = (inID == kAudioUnitProperty_ARAPlugInExtensionBindingWithRoles);
+        auto guarantee_mainthread = _plugin->AlwaysMainThread();
+        p->outPlugInExtension = _plugin->_ext._ara->bind_to_document_controller(
+            _plugin->_plugin, p->inDocumentControllerRef, withRoles ? p->knownRoles : allRoles,
+            withRoles ? p->assignedRoles : allRoles);
+        if (!p->outPlugInExtension) return kAudioUnitErr_InvalidPropertyValue;
+        return noErr;
+      }
 
       case kAudioUnitProperty_CocoaUI:
         LOGINFO("[clap-wrapper] Property: kAudioUnitProperty_CocoaUI {}",
@@ -1144,11 +1348,14 @@ OSStatus WrapAsAUV2::SetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
         }
 
         const bool tempNewSetting = *static_cast<const UInt32 *>(inData) != 0;
+        LOGDETAIL("[clap-wrapper] auv2: host set BypassEffect={} (was {})", tempNewSetting ? 1 : 0,
+                  IsBypassEffect() ? 1 : 0);
         // we're changing the state of bypass
         if (tempNewSetting != IsBypassEffect())
         {
           if (!tempNewSetting && IsBypassEffect() && IsInitialized())
           {  // turning bypass off and we're initialized
+            // Reset the CLAP processor's audio history before resuming from bypass.
             Reset(kAudioUnitScope_Global, 0);
           }
           SetBypassEffect(tempNewSetting);
@@ -1159,6 +1366,19 @@ OSStatus WrapAsAUV2::SetProperty(AudioUnitPropertyID inID, AudioUnitScope inScop
       //      mProcessesInPlace = *static_cast<const UInt32*>(inData) != 0;
       //      return noErr;
       break;
+      case kAudioUnitProperty_OfflineRender:
+      {
+        if (inDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+        const bool offline = *static_cast<const UInt32 *>(inData) != 0;
+        LOGDETAIL("[clap-wrapper] auv2: host set OfflineRender={} (was {})", offline ? 1 : 0,
+                  _offlineRender ? 1 : 0);
+        if (offline != _offlineRender)
+        {
+          _offlineRender = offline;
+          applyRenderMode();
+        }
+        return noErr;
+      }
       case kAudioUnitProperty_MIDIOutputCallbackInfo:
         // this is actually read only
         return noErr;
@@ -1463,7 +1683,7 @@ bool WrapAsAUV2::activateCLAP()
 {
   if (_plugin)
   {
-    assert(!_initialized);
+    assert(!_clapActive);
     // Reconcile the host-chosen bus formats with the plugin's port layout
     // before anything reads the ports: main thread, plugin deactivated. A
     // failure here must fail the activation: ValidFormat can only vet each
@@ -1481,6 +1701,9 @@ bool WrapAsAUV2::activateCLAP()
     auto minSampleFrames = (maxSampleFrames >= 16) ? 16 : 1;
     _plugin->setBlockSizes(minSampleFrames, maxSampleFrames);
     _plugin->setSampleRate(Output(0).GetStreamFormat().mSampleRate);
+
+    // set whenever the host changes it; once more here for a plugin that only reads it at activation
+    applyRenderMode();
 
     // How long onIdle() waits before it decides the host has stopped rendering.
     // A fixed number of ticks cannot work: at 4096 frames and 44.1kHz a block is
@@ -1507,21 +1730,56 @@ bool WrapAsAUV2::activateCLAP()
       // the adapter checks the pointer under it, and must not find one that is
       // half set up (setupProcessing clears the event queue as it goes).
       ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+
+      // Whatever the host set while the plugin was deactivated is queued on the
+      // flush adapter (see SetParameter), and the idle tick may not have had a
+      // chance to deliver it: a host restoring a project sets
+      // kAudioUnitProperty_BypassEffect and then calls Initialize right behind
+      // it, with no idle tick in between. Deliver it now, while the plugin is
+      // still inactive and clap_plugin_params.flush() is therefore
+      // [main-thread] -- the thread every caller of this function guarantees
+      // (Initialize(), and the restart and request_process paths in onIdle()).
+      // Nothing else can be inside the plugin: _initialized is false, so
+      // Render() returns before touching it, and the idle flush is the caller
+      // or holds this same lock. Ordered before activate() on purpose: the
+      // plugin then activates already holding the value, instead of being
+      // handed it in its first process() cycle.
+      if (_flushAdapter)
+      {
+        auto guarantee_mainthread = _plugin->AlwaysMainThread();
+        _flushAdapter->flush();
+      }
+
       if (!_processAdapter) _processAdapter = std::make_unique<Clap::AUv2::ProcessAdapter>();
       _processAdapter->setupProcessing(Inputs(), Outputs(), _plugin->_plugin, _plugin->_ext._params,
                                        this, &_parametertree, this, maxSampleFrames,
                                        _midi_preferred_dialect, _midi_supported_dialects,
                                        clapAudioInputs, clapAudioOutputs);
-      // The deactivated-state flush adapter has no further use, and the gestures
-      // it was tracking belong to the real one now.
+      // The deactivated-state flush adapter has no further use: its parameter
+      // events have just been delivered, and the gestures it was tracking belong
+      // to the real one now.
       _flushAdapter.reset();
     }
 
-    _plugin->activate();
-    _plugin->start_processing();
+    if (!_plugin->activate())
+    {
+      // Take the process adapter built above back down: with no active plugin
+      // behind it, nothing would ever drain what SetParameter queues on it.
+      deactivateCLAP();
+      return false;
+    }
+    _clapActive = true;
+
+    _clapProcessing = _plugin->start_processing();
+    if (!_clapProcessing)
+    {
+      deactivateCLAP();
+      return false;
+    }
     _initialized = true;
+    return true;
   }
-  return true;
+  return false;
 }
 
 void WrapAsAUV2::deactivateCLAP()
@@ -1533,10 +1791,51 @@ void WrapAsAUV2::deactivateCLAP()
       // pointer and then use it, and the idle tick may be inside a flush on it.
       ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
       _initialized = false;
+
+      // Stand the deactivated-state adapter up here, on the main thread, rather
+      // than leaving SetParameter to build it on demand. AUBase calls
+      // SetParameter from ScheduleParameter(), which is the render thread, and
+      // between this reset and the matching activateCLAP() there is no process
+      // adapter for it to queue on -- a window as long as the plugin takes to
+      // rebuild its DSP. A render thread that had to allocate the replacement
+      // would be allocating inside a real-time callback; finding one already
+      // here makes it a queue push and nothing more.
+      //
+      // It is also where the process adapter's own backlog goes. Whatever the
+      // host set since the last render or flush is still queued there, and
+      // dropping the adapter would drop it: the host was told the value took,
+      // and the plugin would never hear it. This is the same loss SetParameter
+      // avoids while the CLAP is deactivated, at the other end of the window --
+      // the moment the adapter goes away rather than the span when there is
+      // none. Delivery is the deactivated path's job from here: the next idle
+      // tick, or activateCLAP() ahead of clap_plugin.activate(), whichever
+      // comes first, both on the main thread with the plugin inactive, which is
+      // where clap_plugin_params.flush() is legal. Nothing is handed to the
+      // plugin here -- it is still active until the deactivate() below, and a
+      // flush at this point would have to claim the audio thread during
+      // teardown.
+      if (auto *flushAdapter = ensureFlushAdapter())
+      {
+        if (_processAdapter && _processAdapter->transferPendingParametersTo(*flushAdapter) > 0)
+        {
+          // Nothing else would ask: the transfer is not a SetParameter, and the
+          // idle tick only flushes when something has asked it to.
+          _requestedFlush = true;
+        }
+      }
+
       _processAdapter.reset();
     }
-    _plugin->stop_processing();
-    _plugin->deactivate();
+    if (_clapProcessing)
+    {
+      _plugin->stop_processing();
+      _clapProcessing = false;
+    }
+    if (_clapActive)
+    {
+      _plugin->deactivate();
+      _clapActive = false;
+    }
   }
 }
 
@@ -1557,15 +1856,40 @@ void WrapAsAUV2::releaseHostMIDIOutput()
 #endif
 }
 
+OSStatus WrapAsAUV2::Reset(AudioUnitScope scope, AudioUnitElement element)
+{
+  ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
+  const auto result = Base::Reset(scope, element);
+  if (result != noErr) return result;
+  if (_processAdapter) _processAdapter->reset();
+  if (_flushAdapter) _flushAdapter->reset();
+  if (_initialized) _plugin->reset();
+  return noErr;
+}
+
 OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTimeStamp &inTimeStamp,
                             UInt32 inFrames)
 {
-  assert(inFlags == 0);
-  ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
-  if (_initialized && (inFlags == 0))
+  // None of the flags a host may set on the way in mean "do not process":
+  // DoNotCheckRenderArgs only tells AUBase to skip its argument checks, and an
+  // input the upstream unit marked silent still has to reach a plugin that may
+  // have a tail. Only the offline phases that are not a render pass are refused,
+  // and this is not an offline unit, so they should never arrive at all.
+  constexpr AudioUnitRenderActionFlags cannotProcess =
+      kAudioOfflineUnitRenderAction_Preflight | kAudioOfflineUnitRenderAction_Complete;
+
+  // try_lock, not lock: onIdle() can hold this across clap_plugin_params.flush(),
+  // which is plugin code of unbounded duration. A block the render thread would
+  // have had to wait for is a block it renders silent instead.
+  std::unique_lock<ClapWrapper::detail::shared::SpinLock> processGuard(_processLock, std::try_to_lock);
+  if (processGuard.owns_lock() && _initialized && !(inFlags & cannotProcess))
   {
     // do the render dance
-    Clap::AUv2::ProcessData data{inFlags, inTimeStamp, inFrames, this};
+    // The adapter hands these to PullInput, which ORs in whatever the upstream
+    // unit reports -- including its own OutputIsSilence. Ours is set below, on
+    // purpose; inheriting it would tell the host this plugin rendered silence.
+    AudioUnitRenderActionFlags pullFlags = inFlags;
+    Clap::AUv2::ProcessData data{pullFlags, inTimeStamp, inFrames, this};
 
     // retrieve musical information for this render block
 
@@ -1640,6 +1964,32 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
     //                                        ()
     //                                        {}
     //                                        );
+
+    // The plugin rendered: whatever silence the host or an upstream unit
+    // claimed on the way in does not describe this output.
+    inFlags &= static_cast<AudioUnitRenderActionFlags>(~kAudioUnitRenderAction_OutputIsSilence);
+  }
+  else
+  {
+    // Nothing rendered this cycle (the CLAP is down while onIdle() cycles it for
+    // a restart, or that tick still holds the process lock), and AUBase will not
+    // silence anything for us: the AU stays initialized throughout, so
+    // DoRenderBus copies the output element's cache into the host's buffer after
+    // every noErr Render and returning without writing replays the last block.
+    // Zero every output element, not just the bus being rendered - RenderBus
+    // answers the others from their caches - and the silence flag on top is only
+    // a hint. _renderedSinceIdle is left alone: the idle tick's flush still has
+    // to make up for this block.
+    const auto numOutputs = Outputs().GetNumberOfElements();
+    for (UInt32 i = 0; i < numOutputs; ++i)
+    {
+      AudioBufferList &buffers = Output(i).PrepareBuffer(inFrames);
+      for (UInt32 j = 0; j < buffers.mNumberBuffers; ++j)
+      {
+        std::memset(buffers.mBuffers[j].mData, 0, buffers.mBuffers[j].mDataByteSize);
+      }
+    }
+    inFlags |= kAudioUnitRenderAction_OutputIsSilence;
   }
   return noErr;
 }
@@ -1654,6 +2004,8 @@ OSStatus WrapAsAUV2::Render(AudioUnitRenderActionFlags &inFlags, const AudioTime
 
 void WrapAsAUV2::onBeginEdit(clap_id id)
 {
+  _openGestures.fetch_add(1, std::memory_order_relaxed);
+
 #ifdef NOTIFYDIRECT
   AudioUnitEvent myEvent;
   myEvent.mEventType = kAudioUnitEvent_BeginParameterChangeGesture;
@@ -1672,6 +2024,13 @@ void WrapAsAUV2::onPerformEdit(const clap_event_param_value_t *value)
 {
 #ifdef NOTIFYDIRECT
   Globals()->SetParameter(value->param_id, value->value);
+
+  // A plugin that moves its own bypass - restoring a project, or a bypass
+  // control in its own UI - has to move the host's bypass button with it, and
+  // a parameter value change is not that: the button is a property. The queued
+  // branch below has carried this since the bypass parameter was supported,
+  // but NOTIFYDIRECT means that branch never runs.
+  noteBypassParameterValue(value->param_id, value->value);
   AudioUnitEvent myEvent;
   myEvent.mEventType = kAudioUnitEvent_ParameterValueChange;
   myEvent.mArgument.mParameter.mAudioUnit = GetComponentInstance();
@@ -1687,6 +2046,13 @@ void WrapAsAUV2::onPerformEdit(const clap_event_param_value_t *value)
 
 void WrapAsAUV2::onEndEdit(clap_id id)
 {
+  // Never below zero: an end without a begin must not make a later gesture
+  // look closed while it is still open.
+  auto open = _openGestures.load(std::memory_order_relaxed);
+  while (open > 0 && !_openGestures.compare_exchange_weak(open, open - 1, std::memory_order_relaxed))
+  {
+  }
+
 #ifdef NOTIFYDIRECT
   AudioUnitEvent myEvent;
   myEvent.mEventType = kAudioUnitEvent_EndParameterChangeGesture;
@@ -1731,32 +2097,19 @@ void WrapAsAUV2::pushQueuedEventsToHost()
       break;
       case queueEvent::type::editvalue:
       {
-        Globals()->SetParameter(e._data._id, e._data._value.value);
-        if (e._data._id == _bypassParamID)
-        {
-          // Decided under the lock, announced outside it: PropertyChanged runs
-          // the host's listeners synchronously and they are free to come back in
-          // through the property getters.
-          std::optional<bool> bypassed;
-          {
-            std::lock_guard<std::mutex> guard(_paramTreeMutex);
-            auto p = _parametertree.find(_bypassParamID);
-            if (p != _parametertree.end())
-            {
-              const auto &info = p->second->info();
-              bypassed = (e._data._value.value >= 0.5 * (info.min_value + info.max_value));
-            }
-          }
-          if (bypassed && *bypassed != _isBypassed)
-          {
-            _isBypassed = *bypassed;
-            PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
-          }
-        }
+        // `_data._id` is the wrong member here and always has been: a
+        // ValueEvent fills `_data._value`, and `_id` aliases the event
+        // header's `size` field, so every parameter in this branch was
+        // addressed as 32. The two other wrappers read `_value.param_id`.
+        const auto paramId = (AudioUnitParameterID)e._data._value.param_id;
+
+        Globals()->SetParameter(paramId, e._data._value.value);
+        noteBypassParameterValue(e._data._value.param_id, e._data._value.value);
+
         AudioUnitEvent myEvent;
         myEvent.mEventType = kAudioUnitEvent_ParameterValueChange;
         myEvent.mArgument.mParameter.mAudioUnit = GetComponentInstance();
-        myEvent.mArgument.mParameter.mParameterID = (AudioUnitParameterID)e._data._id;
+        myEvent.mArgument.mParameter.mParameterID = paramId;
         myEvent.mArgument.mParameter.mScope = kAudioUnitScope_Global;
         myEvent.mArgument.mParameter.mElement = 0;
         AUEventListenerNotify(NULL, NULL, &myEvent);
@@ -1768,6 +2121,10 @@ void WrapAsAUV2::pushQueuedEventsToHost()
 
 void WrapAsAUV2::onIdle()
 {
+  // Preserve pending work when a host lifecycle call owns the CLAP main-thread state.
+  // Waiting here could block the real UI thread while host initialization waits for it.
+  const std::unique_lock<ausdk::AUMutex> mainThreadGuard(*_mainThreadMutex, std::try_to_lock);
+  if (!mainThreadGuard.owns_lock()) return;
   if (!_plugin) return;
 
   pushQueuedEventsToHost();
@@ -1785,12 +2142,47 @@ void WrapAsAUV2::onIdle()
     PropertyChanged(kAudioUnitProperty_FactoryPresets, kAudioUnitScope_Global, 0);
   }
 
-  if (_requestMarkDirty.exchange(false))
+  if (_bypassChanged.exchange(false))
   {
+    // The bypass moved from the plugin's side (see noteBypassParameterValue).
+    // The host's own bypass button follows this property and nothing else, so
+    // without it the button and the audio disagree until something else
+    // happens to refresh it.
+    LOGINFO("[clap-wrapper] auv2: bypass now {} (announced from the plugin side)",
+            _isBypassed ? "on" : "off");
+    PropertyChanged(kAudioUnitProperty_BypassEffect, kAudioUnitScope_Global, 0);
+  }
+
+  // Not while the plugin is in a parameter gesture. Logic records none of the
+  // parameter changes of a gesture that the PresentPreset notification below
+  // arrives in, as if it were a preset load - in Latch and Write the lane
+  // keeps the value from before the touch. A plugin can easily get there:
+  // the change that a gesture reports is often a change to its state as well,
+  // and a mark_dirty() for it reaches onIdle() before the gesture has ended.
+  // Once every gesture has ended the host has recorded what it needed, and the
+  // notification goes out on the next idle tick.
+  bool holdMarkDirty = false;
+  if (_requestMarkDirty && _openGestures.load(std::memory_order_relaxed) > 0)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (!_markDirtyHeldSince) _markDirtyHeldSince = now;
+    holdMarkDirty = now - *_markDirtyHeldSince < kMaxMarkDirtyHold;
+  }
+
+  if (!holdMarkDirty && _requestMarkDirty.exchange(false))
+  {
+    _markDirtyHeldSince.reset();
+
     // The plugin's state no longer matches what the host last read. Apple's
     // v2->v3 bridge turns this into a KVO notification on the AUAudioUnit's
     // fullState, so v3 hosts hear it too.
     PropertyChanged(kAudioUnitProperty_ClassInfo, kAudioUnitScope_Global, 0);
+    // Logic Pro does not listen to ClassInfo: a plugin whose state is not
+    // (only) its parameters changed, called mark_dirty, and Logic's Compare
+    // button stayed dark. What Logic does hear is the preset changing, so that
+    // is announced as well. The preset itself is unchanged, and a host that
+    // reads it gets the same answer as before.
+    PropertyChanged(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
   }
 
   if (_requestUICallback)
@@ -1801,6 +2193,15 @@ void WrapAsAUV2::onIdle()
       auto guarantee_mainthread = _plugin->AlwaysMainThread();
       _plugin->_plugin->on_main_thread(_plugin->_plugin);
     }
+  }
+
+  // A resize the plugin asked for off the main thread, parked by
+  // gui_request_resize(). The exchange also drops a request whose editor has gone
+  // away in the meantime.
+  if (const auto packedSize = _requestedUISize.exchange(0); packedSize != 0 && _uiconn._window)
+  {
+    auto guarantee_mainthread = _plugin->AlwaysMainThread();
+    auv2shared_mm_request_resize(_uiconn._window, packedSize >> 16, packedSize & 0xffff);
   }
 
   if (_requestRestart.exchange(false) && _plugin)
@@ -1814,8 +2215,8 @@ void WrapAsAUV2::onIdle()
     // rebuild. Render holds it for its whole body, so once it is acquired no
     // render is inside the process adapter; clearing _initialized under it
     // keeps the ones that follow out while the plugin is torn down and stood
-    // back up. Those renders return without touching the buffers, exactly as
-    // they do before the AU is initialized.
+    // back up. The AU stays initialized throughout, so those renders still
+    // reach Render(), which zeroes the output (see the else branch there).
     bool wasInitialized;
     {
       ClapWrapper::detail::shared::SpinLockGuard processGuard(_processLock);
@@ -1827,8 +2228,8 @@ void WrapAsAUV2::onIdle()
       deactivateCLAP();
       // Cannot fail for the format-pair reason Initialize guards against:
       // the formats have not changed since the last successful activation.
-      // If it fails anyway, _initialized stays false and renders return
-      // silence, the same state as before Initialize.
+      // If it fails anyway, _initialized stays false and renders are silent
+      // until request_process() below or the host's next Initialize recovers.
       if (!activateCLAP())
       {
         LOGINFO("[clap-wrapper] restart: could not reactivate the plugin");
@@ -1848,9 +2249,8 @@ void WrapAsAUV2::onIdle()
     // activate/start_processing pair, which it drives from AU Initialize() --
     // so if the AU is initialized and the CLAP is not running underneath it,
     // stand it back up. No lock is needed to decide that: activateCLAP()
-    // publishes _initialized last, and a render that reads it false returns
-    // without touching the plugin, exactly as it does before the AU is
-    // initialized at all.
+    // publishes _initialized last, and a render that reads it false outputs
+    // silence without touching the plugin.
     if (IsInitialized() && !_initialized)
     {
       activateCLAP();
@@ -1866,7 +2266,8 @@ void WrapAsAUV2::onIdle()
   // In CLAP a plugin can only push an output event -- a value its own editor
   // changed, the gesture around it -- from inside process() or flush(), and the
   // host's own parameter sets only reach the plugin the same way (SetParameter
-  // queues them on the process adapter). Both directions therefore stop dead
+  // queues them on the process adapter while the plugin is active, and on the
+  // flush adapter while it is not). Both directions therefore stop dead
   // whenever the host stops rendering, and AU hosts do stop: Logic will not run
   // a track it knows carries no signal, and an initialized unit can sit there
   // for minutes without a single Render() call. The VST3 SDK's AU wrapper and
@@ -1921,7 +2322,9 @@ void WrapAsAUV2::onIdle()
     else
     {
       // Deactivated: the real adapter does not exist, and flush() is
-      // [main-thread] here.
+      // [main-thread] here. This is also the path that carries the host's
+      // parameter sets on an uninitialized unit -- SetParameter queues them on
+      // the flush adapter -- so it is a real delivery, not a courtesy call.
       auto guarantee_mainthread = _plugin->AlwaysMainThread();
       flushParameters();
     }
@@ -1931,21 +2334,29 @@ void WrapAsAUV2::onIdle()
   pushQueuedEventsToHost();
 }
 
-// Builds a throwaway process adapter to flush against, for the deactivated case
-// only: the real one lives between activateCLAP() and deactivateCLAP(), and
-// clap_plugin_params.flush() is [main-thread] exactly while the plugin is
-// inactive. Callers check _initialized under _processLock.
-void WrapAsAUV2::flushParameters()
+// The process adapter for the deactivated case: the real one lives between
+// activateCLAP() and deactivateCLAP(), and this one is what SetParameter queues
+// onto and flushParameters() flushes while the CLAP is inactive. Built on first
+// use, and kept between flushes rather than built per call, the way the VST3
+// wrapper builds its throwaway: a gesture the plugin opens in one deactivated
+// flush and closes in the next has to find the same adapter, because that is
+// where the open was recorded -- a close arriving at a fresh one is dropped, and
+// the host stays armed on the parameter. activateCLAP() flushes and releases
+// it. No audio is involved: a zero numMaxSamples skips the silent-stream
+// buffers, and the plugin is handed no audio ports.
+// Callers hold _processLock. Null when the plugin has no params extension,
+// in which case there is nothing to queue and nothing to flush.
+//
+// Allocates on first use, so it must not be reached first from a render thread.
+// It cannot be: deactivateCLAP() builds it as it drops the process adapter, so
+// the restart window always has one ready, and the only other moment without a
+// process adapter is before the first Initialize -- where the host is setting
+// properties on an uninitialized unit from the main thread and no render exists
+// to call ScheduleParameter at all.
+Clap::AUv2::ProcessAdapter *WrapAsAUV2::ensureFlushAdapter()
 {
-  if (!_plugin || !_plugin->_ext._params) return;
+  if (!_plugin || !_plugin->_ext._params) return nullptr;
 
-  // Kept between flushes rather than built per call, the way the VST3 wrapper
-  // builds its throwaway: a gesture the plugin opens in one deactivated flush
-  // and closes in the next has to find the same adapter, because that is where
-  // the open was recorded -- a close arriving at a fresh one is dropped, and
-  // the host stays armed on the parameter. activateCLAP() releases it.
-  // No audio is involved: a zero numMaxSamples skips the silent-stream buffers,
-  // and the plugin is handed no audio ports.
   if (!_flushAdapter)
   {
     _flushAdapter = std::make_unique<Clap::AUv2::ProcessAdapter>();
@@ -1953,14 +2364,25 @@ void WrapAsAUV2::flushParameters()
                                    &_parametertree, this, 0, _midi_preferred_dialect,
                                    _midi_supported_dialects, 0, 0);
   }
-  _flushAdapter->flush();
+  return _flushAdapter.get();
+}
+
+// Flushes the deactivated-case adapter: clap_plugin_params.flush() is
+// [main-thread] exactly while the plugin is inactive. Callers check
+// _initialized under _processLock.
+void WrapAsAUV2::flushParameters()
+{
+  if (auto *flushAdapter = ensureFlushAdapter())
+  {
+    flushAdapter->flush();
+  }
 }
 
 OSStatus WrapAsAUV2::SaveState(CFPropertyListRef *ptPList)
 {
   if (!ptPList) return kAudioUnitErr_InvalidParameter;
 
-  if (!IsInitialized()) return kAudioUnitErr_Uninitialized;
+  if (!_plugin) return kAudioUnitErr_Uninitialized;
 
   auto guarantee_mainthread = _plugin->AlwaysMainThread();
 
@@ -2009,13 +2431,17 @@ OSStatus WrapAsAUV2::SaveState(CFPropertyListRef *ptPList)
     CFRelease(tData);
     chunk.clear();
 
-    if (_current_program_name == nullptr)
+    // The name is the present preset's, as AUBase::SaveState writes it: the
+    // factory preset the host or the plugin chose last, or the name of the
+    // state restored last.
+    AUPreset present{};
+    if (DispatchGetProperty(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &present) ==
+            noErr &&
+        present.presetName)
     {
-      _current_program_name = CFStringCreateWithCString(NULL, "Program", kCFStringEncodingUTF8);
+      CFDictionarySetValue(*dict, CFSTR(kAUPresetNameKey), present.presetName);
+      CFRelease(present.presetName);  // retained for the caller
     }
-    // const char  *name = "blarb";
-    // mPlugin->getProgramName(name);
-    CFDictionarySetValue(*dict, CFSTR(kAUPresetNameKey), _current_program_name);
 
     *ptPList = static_cast<CFPropertyListRef>(dict.release());  // transfer ownership
 #endif
@@ -2028,7 +2454,14 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
 {
   if (!plist) return kAudioUnitErr_InvalidParameter;
 
-  if (!IsInitialized()) return kAudioUnitErr_Uninitialized;
+  if (!_plugin) return kAudioUnitErr_Uninitialized;
+
+  auto guarantee_mainthread = _plugin->AlwaysMainThread();
+
+  if (!_plugin->_ext._state)
+  {
+    return AUBase::RestoreState(plist);
+  }
 
   CFDictionaryRef tDict = CFDictionaryRef(plist);
 
@@ -2038,6 +2471,15 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
   {
     return -1;
   }
+
+  // The saved name becomes the present preset, as in AUBase::RestoreState, so
+  // the next SaveState writes it again. Set before the state loads: a preset
+  // the plugin reports as loaded from it takes its place.
+  const void *pName = CFDictionaryGetValue(tDict, CFSTR(kAUPresetNameKey));
+  const bool hasName = pName && CFGetTypeID(CFTypeRef(pName)) == CFStringGetTypeID();
+  NewCustomPresetSet(AUPreset{-1, hasName ? static_cast<CFStringRef>(pName) : CFSTR("Untitled")});
+  PropertyChanged(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
+
   /*
    * In the read side I fall through to default, whereas in the write
    * side I use an 'else' on the set of stream formats. This means
@@ -2069,12 +2511,6 @@ OSStatus WrapAsAUV2::RestoreState(CFPropertyListRef plist)
     return noErr;
   }
 #endif
-
-  const void *pName = CFDictionaryGetValue(tDict, CFSTR(kAUPresetNameKey));
-  if (pName)
-  {
-    _current_program_name = CFStringCreateCopy(NULL, (CFStringRef)pName);
-  }
 
   CFDataRef tData = CFDataRef(pData);
 
@@ -2466,6 +2902,9 @@ void WrapAsAUV2::PostConstructor()
     Inputs().GetElement(0)->SetName(CFSTR("Input"));
     LOGINFO("[clap-wrapper] PostConstructor: added placeholder silent input bus");
   }
+
+  // The timer must not enter the CLAP while its initial port configuration is being queried.
+  _os_attached.on();
 }
 
 UInt32 WrapAsAUV2::GetAudioChannelLayout(AudioUnitScope scope, AudioUnitElement element,

@@ -25,6 +25,7 @@
 #include <pluginterfaces/vst/ivstchannelcontextinfo.h>
 #include <pluginterfaces/vst/ivstcontextmenu.h>
 #include <pluginterfaces/vst/ivstattributes.h>
+#include <pluginterfaces/vst/ivstprefetchablesupport.h>
 #include <public.sdk/source/vst/vstsinglecomponenteffect.h>
 #include <public.sdk/source/vst/vstnoteexpressiontypes.h>
 
@@ -53,6 +54,7 @@ namespace Clap
 {
 class ProcessAdapter;
 }
+class Vst3Parameter;
 
 class queueEvent
 {
@@ -122,6 +124,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
                    public Steinberg::Vst::INoteExpressionController,
                    public Steinberg::Vst::IContextMenuTarget,
                    public Steinberg::Vst::ChannelContext::IInfoListener,
+                   public Steinberg::Vst::IPrefetchableSupport,
                    public ARA::IPlugInEntryPoint,
                    public ARA::IPlugInEntryPoint2,
                    public Presonus::IGainReductionInfo,
@@ -139,6 +142,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
     , Steinberg::Vst::IMidiMapping()
     , Steinberg::Vst::INoteExpressionController()
     , Steinberg::Vst::ChannelContext::IInfoListener()
+    , Steinberg::Vst::IPrefetchableSupport()
     , ARA::IPlugInEntryPoint()
     , ARA::IPlugInEntryPoint2()
     , Presonus::IGainReductionInfo()
@@ -196,6 +200,9 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 
   //----from IInfoListener--------------------------------------
   tresult PLUGIN_API setChannelContextInfos(Vst::IAttributeList *list /*in*/) override;
+
+  //----from IPrefetchableSupport--------------------------------
+  tresult PLUGIN_API getPrefetchableSupport(Vst::PrefetchableSupport &prefetchable /*out*/) override;
 
   //----from INoteExpressionController-------------------------
   /** Returns number of supported note change types for event bus index and channel. */
@@ -262,37 +269,45 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   }
   if (::Steinberg::FUnknownPrivate::iidEqual(iid, IContextMenuTarget::iid))
   {
-    if (_plugin->_ext._contextmenu)
+    if (_plugin && _plugin->_ext._contextmenu)
     {
       DEF_INTERFACE(IContextMenuTarget);
     }
   }
   if (::Steinberg::FUnknownPrivate::iidEqual(iid, IPlugInEntryPoint::iid))
   {
-    if (_plugin->_ext._ara)
+    if (_plugin && _plugin->_ext._ara)
     {
       DEF_INTERFACE(IPlugInEntryPoint)
     }
   }
   if (::Steinberg::FUnknownPrivate::iidEqual(iid, IPlugInEntryPoint2::iid))
   {
-    if (_plugin->_ext._ara)
+    if (_plugin && _plugin->_ext._ara)
     {
       DEF_INTERFACE(IPlugInEntryPoint2)
     }
   }
   if (::Steinberg::FUnknownPrivate::iidEqual(iid, Presonus::IGainReductionInfo::iid))
   {
-    if (_plugin->_ext._gainreduc)
+    if (_plugin && _plugin->_ext._gainreduc)
     {
       DEF_INTERFACE(Presonus::IGainReductionInfo);
     }
   }
   if (::Steinberg::FUnknownPrivate::iidEqual(iid, Steinberg::Vst::ChannelContext::IInfoListener::iid))
   {
-    if (_plugin->_ext._trackinfo)
+    if (_plugin && _plugin->_ext._trackinfo)
     {
       DEF_INTERFACE(Steinberg::Vst::ChannelContext::IInfoListener);
+    }
+  }
+
+  if (::Steinberg::FUnknownPrivate::iidEqual(iid, Steinberg::Vst::IPrefetchableSupport::iid))
+  {
+    if (_plugin && _plugin->_ext._render)
+    {
+      DEF_INTERFACE(Steinberg::Vst::IPrefetchableSupport);
     }
   }
 
@@ -311,6 +326,7 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   IPtr<Steinberg::Vst::IContextMenu> vst3ContextMenu = nullptr;
   IPtr<Steinberg::Vst::IHostApplication> vst3HostApplication = nullptr;
   std::string wrapper_hostname = "CLAP-As-VST3-Wrapper";
+  std::string underlying_hostname;
   std::vector<wrapper_context_menu_item> contextmenuitems;
   uint32_t vst3ContextMenuParamID = 0;
 
@@ -353,6 +369,14 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   bool unregister_timer(clap_id timer_id) override;
 
   const char *host_get_name() override;
+  const char *wrapper_flavor() const override
+  {
+    return CLAP_WRAPPER_HOST_FLAVOR_VST3;
+  }
+  const char *underlying_host_name() const override
+  {
+    return underlying_hostname.empty() ? nullptr : underlying_hostname.c_str();
+  }
 
   bool supportsContextMenu() const override;
   // context_menu
@@ -375,9 +399,11 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 #if LIN
   // While an editor is open the host's run loop drives onIdle() on the real
   // main thread and the Linux helper thread stands down. \see attachTimers()
+  //
+  // Called on the helper thread, which is why _iRunLoop is atomic.
   bool hasOwnIdleSource() const override
   {
-    return _iRunLoop != nullptr;
+    return _iRunLoop.load() != nullptr;
   }
 #endif
 
@@ -411,7 +437,11 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 
  private:
   // helper functions
-  void addAudioBusFrom(const clap_audio_port_info_t *info, bool is_input);
+  void addAudioBusFrom(uint32_t index, const clap_audio_port_info_t *info, bool is_input);
+  // the VST3 arrangement a CLAP port describes: its channel map when it implements
+  // clap.surround or clap.ambisonic, and otherwise a guess from the channel count
+  Vst::SpeakerArrangement speakerArrangementFor(uint32_t index, const clap_audio_port_info_t *info,
+                                                bool is_input);
   void addMIDIBusFrom(const clap_note_port_info_t *info, uint32_t index, bool is_input);
   void updateAudioBusses();
 
@@ -482,9 +512,15 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   // Built in setupParameters() when the plugin implements preset-load. The
   // index itself is shared per module and crawls on a background thread, so
   // the list can be empty here and fill in later; onPresetIndexComplete() is
-  // what tells the host to look again.
+  // what tells the host to look again. The selector always exists once an index
+  // does - hidden while the crawl runs - and onIdle() grows it in place.
   void setupPresets();
   void onPresetIndexComplete();
+  // The selector parameter, or nullptr. Its presetCount() - never the live size
+  // of _presetIndex - is what the host has been told about.
+  Vst3Parameter *presetSelector() const;
+  // Moves the selector to `index` and tells the host, as a bracketed edit.
+  void moveSelectorTo(Vst3Parameter &param, size_t index);
   bool isPresetProgramList(Vst::ProgramListID listId) const
   {
     return _presetParamId != Vst::kNoParamId && listId == (Vst::ProgramListID)_presetParamId;
@@ -500,7 +536,22 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
   // Set from the audio thread by onRequestPresetLoad(), drained in onIdle().
   // Coalescing is correct: three program changes in one block should load the
   // last preset, not three.
-  std::atomic<int64_t> _presetLoadRequest{-1};
+  //
+  // One word carries two facts, on purpose:
+  //
+  //   >= 0                    a preset the host asked for, not yet loaded
+  //   kNoPresetRequest        nothing pending
+  //   kAdoptNextPresetValue   armed by a successful setState(): the next
+  //                           selector value the host sends is where the
+  //                           host's selector stands, not a preset to load
+  //
+  // One word is what closes the race: setState() arms and drops in a single
+  // store, the audio thread decides and publishes in a single compare-exchange
+  // (\see onRequestPresetLoad). Armed by setState() and nowhere else, so a
+  // fresh instance's first program change is a real one.
+  static constexpr int64_t kNoPresetRequest = -1;
+  static constexpr int64_t kAdoptNextPresetValue = -2;
+  std::atomic<int64_t> _presetLoadRequest{kNoPresetRequest};
   // The selector value already in effect: the index onIdle() last acted on,
   // or the one preset_loaded() resolved. A parameter change is only a request
   // when it names something else.
@@ -545,7 +596,9 @@ class ClapAsVst3 : public Steinberg::Vst::SingleComponentEffect,
 
   void attachTimers(Steinberg::Linux::IRunLoop *);
   void detachTimers(Steinberg::Linux::IRunLoop *);
-  Steinberg::Linux::IRunLoop *_iRunLoop{nullptr};
+  // Written on the host's main thread, read from the helper thread; every
+  // write to null is followed by os::idleSourceChanged() to wake the helper.
+  std::atomic<Steinberg::Linux::IRunLoop *> _iRunLoop{nullptr};
 #endif
 
 #if LIN

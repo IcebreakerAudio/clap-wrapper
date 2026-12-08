@@ -25,6 +25,7 @@
 #endif
 
 #include "detail/clap/fsutil.h"
+#include "clapwrapper/standalone_features.h"
 #include <clap/ext/draft/gain-adjustment-metering.h>
 
 namespace Clap
@@ -73,6 +74,17 @@ class IHost
 
   virtual bool track_info_get(clap_track_info_t *info) = 0;
   virtual const char *host_get_name() = 0;
+
+  // one of CLAP_WRAPPER_HOST_FLAVOR_*, reported through CLAP_WRAPPER_HOST_INFORMATION
+  virtual const char *wrapper_flavor() const = 0;
+  // set before the plugin is created and not changed after; nullptr when unknowable
+  virtual const char *underlying_host_name() const = 0;
+
+  // CLAP_WRAPPER_STANDALONE_FEATURES; only the standalone answers
+  virtual const clap_wrapper_standalone_features_t *standalone_features()
+  {
+    return nullptr;
+  }
 
   // clap.preset-load, host side. Defaulted rather than pure: only the formats
   // that can show a preset list (VST3 program lists, AU factory presets) have
@@ -127,6 +139,8 @@ struct ClapPluginExtensions
   const clap_plugin_audio_ports_t *_audioports = nullptr;
   const clap_plugin_audio_ports_activation_t *_audio_ports_activation = nullptr;
   const clap_plugin_configurable_audio_ports_t *_configurable_audio_ports = nullptr;
+  const clap_plugin_surround_t *_surround = nullptr;
+  const clap_plugin_ambisonic_t *_ambisonic = nullptr;
   const clap_plugin_gui_t *_gui = nullptr;
   const clap_plugin_note_ports_t *_noteports = nullptr;
   const clap_plugin_latency_t *_latency = nullptr;
@@ -139,6 +153,8 @@ struct ClapPluginExtensions
   const clap_plugin_gain_adjustment_metering_t *_gainreduc = nullptr;
   const clap_plugin_auv2_param_ordering_t *_auv2_param_ordering = nullptr;
   const clap_plugin_preset_load_t *_preset_load = nullptr;
+  // the plugin side of CLAP_WRAPPER_STANDALONE_FEATURES; only the standalone asks
+  const clap_wrapper_plugin_standalone_features_t *_standalone_features = nullptr;
 #if LIN
   const clap_plugin_posix_fd_support *_posixfd = nullptr;
 #endif
@@ -179,7 +195,8 @@ class Plugin
   {
     return &_host;
   }
-  void connectClap(const clap_plugin_t *clap);
+  /// Takes ownership of the instance and reports whether its CLAP initialization succeeded.
+  bool connectClap(const clap_plugin_t *clap);
 
  public:
   Plugin(const Plugin &) = delete;
@@ -281,6 +298,19 @@ class Plugin
   bool track_info_get(clap_track_info_t *info)
   {
     return _parentHost->track_info_get(info);
+  }
+
+  const char *wrapper_flavor() const
+  {
+    return _parentHost->wrapper_flavor();
+  }
+  const char *underlying_host_name() const
+  {
+    return _parentHost->underlying_host_name();
+  }
+  const clap_wrapper_standalone_features_t *standalone_features()
+  {
+    return _parentHost->standalone_features();
   }
 
   // clap_timer support

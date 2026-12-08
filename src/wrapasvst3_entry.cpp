@@ -66,6 +66,7 @@ using namespace Steinberg::Vst;
 //------------------------------------------------------------------------
 
 #include "detail/clap/fsutil.h"
+#include "detail/clap/preset_discovery.h"
 #include "detail/vst3/categories.h"
 #include "clap_proxy.h"
 
@@ -102,6 +103,11 @@ Clap::Library &hostedClapLibrary()
 static Steinberg::ModuleTerminator gReleaseHostedClapLibrary(
     []()
     {
+      // First: the crawl thread runs inside the hosted .clap and must be joined
+      // before it is deinit()ed and unmapped. And here rather than at static
+      // destruction - the host calls ExitDll(), so no loader lock is held.
+      Clap::PresetIndex::resetCache();
+
       delete gHostedClapLibrary;
       gHostedClapLibrary = nullptr;
     });
@@ -383,11 +389,12 @@ IPluginFactory *GetPluginFactoryEntryPoint()
       LOGINFO("creating ARA companion factories");
       auto factory = gClapLibrary._pluginFactoryARAInfo;
       auto count = factory->get_factory_count(factory);
+      LOGDETAIL("number of ARA plugins: {}", count);
       for (decltype(count) i = 0; i < count; ++i)
       {
         auto matching_plugin = factory->get_plugin_id(factory, i);
-        LOGDETAIL("number of ARA plugins: {}", numPlugins);
-        for (int ctr = 0; ctr < numPlugins; ++ctr)
+        bool matched = false;
+        for (int ctr = 0; matching_plugin && ctr < numPlugins; ++ctr)
         {
           auto &clapdescr = gClapLibrary.plugins[ctr];
           if (!strcmp(clapdescr->id, matching_plugin))
@@ -416,8 +423,14 @@ IPluginFactory *GetPluginFactoryEntryPoint()
             gPluginFactory->registerClass(&gCreationContexts.back()->classinfo,
                                           ClapAsVst3::createInstance, gCreationContexts.back().get());
 
+            matched = true;
             break;
           }
+        }
+        if (!matched)
+        {
+          LOGINFO("ARA factory #{} refers to unknown plugin id '{}', skipped", i,
+                  matching_plugin ? matching_plugin : "(null)");
         }
       }
     }

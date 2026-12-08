@@ -17,6 +17,8 @@
 #include <AudioUnitSDK/AUBase.h>
 #include <CoreMIDI/CoreMIDI.h>
 #include "auv2_shared.h"
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <map>
@@ -370,7 +372,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
 
   // connection from plugin to view
   ui_connection _uiconn;
-  bool _uiIsOpened;
+  // Written on the main thread as the editor comes and goes, read from whatever
+  // thread the plugin calls gui_request_resize() on.
+  std::atomic_bool _uiIsOpened;
 
   bool initializeClapDesc();
 
@@ -589,6 +593,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
   OSStatus SaveState(CFPropertyListRef *ptPList) override;
   OSStatus RestoreState(CFPropertyListRef plist) override;
 
+  /// Clears host render caches, pending notes, and the active CLAP processor.
+  OSStatus Reset(AudioUnitScope scope, AudioUnitElement element) override;
+
   // render
   OSStatus Render(AudioUnitRenderActionFlags &inFlags, const AudioTimeStamp &inTimeStamp,
                   UInt32 inFrames) override;
@@ -617,11 +624,10 @@ class WrapAsAUV2 : public ausdk::AUBase,
     // call that reported dirty. The flag also collapses bursts into one
     // notification per idle tick.
     //
-    // Deliberately not accompanied by kAudioUnitProperty_PresentPreset. That
-    // is now a real property (the wrapper does publish factory presets - see
-    // GetPresets below), but it changes when a preset is *loaded*, not when
-    // the plugin's state drifts from what the host cached; preset_loaded() is
-    // what notifies it.
+    // Accompanied by a kAudioUnitProperty_PresentPreset notification, though
+    // the preset has not changed: Logic Pro ignores ClassInfo, and only that
+    // lights its Compare button. Held back while a parameter gesture is open,
+    // because Logic then records nothing of that gesture. See onIdle().
     _requestMarkDirty = true;
   }
   void restartPlugin() override
@@ -673,12 +679,40 @@ class WrapAsAUV2 : public ausdk::AUBase,
 
   bool gui_can_resize() override
   {
-    return false;
+    // The Cocoa view is the only thing in AUv2 the wrapper can give a size to,
+    // so this is true exactly while there is one.
+    return _uiIsOpened.load();
   }
   bool gui_request_resize(uint32_t width, uint32_t height) override
   {
-    extern bool auv2shared_mm_request_resize(const clap_window_t *, uint32_t, uint32_t);
-    return auv2shared_mm_request_resize(_uiconn._window, width, height);
+    // 0 is the sentinel in the packed request below, and UIs with 65kx65k
+    // resolution are not supported.
+    if (width == 0 || height == 0) return false;
+    if ((width > 0xffff) || (height > 0xffff)) return false;
+    if (!_uiIsOpened.load()) return false;
+
+    // On the main thread the view is resized right here, and its -setFrame:
+    // override hands the size straight back through set_size() before this
+    // returns. That echo is deliberate and is what AU Cocoa hosts rely on: the
+    // content is laid out to the new frame before control goes back to the host,
+    // and the frame change is what the host follows. Logic's AU view wrapper
+    // resizes its own window from the AU view's NSViewFrameDidChangeNotification,
+    // and places the view at (0, 0) itself - so the frame here is always given
+    // origin (0, 0) too. Keeping the view's current origin instead, or deferring
+    // the resize and suppressing the echo, left the editor drawn out of place in
+    // Logic (#574, reverted in #575).
+    if (auv2shared_mm_is_main_thread())
+    {
+      return auv2shared_mm_request_resize(_uiconn._window, width, height);
+    }
+
+    // request_resize is [thread-safe], AppKit and set_size() are not. Off the
+    // main thread the request is parked for onIdle(), which applies it the same
+    // way. A request that has not been serviced yet is simply replaced: only the
+    // last size the plugin asked for is worth anything. true says it was
+    // accepted and will be handled asynchronously.
+    _requestedUISize.store((width << 16) | height);
+    return true;
   }
   bool gui_request_show() override
   {
@@ -696,6 +730,15 @@ class WrapAsAUV2 : public ausdk::AUBase,
   bool unregister_timer(clap_id timer_id) override
   {
     return false;
+  }
+
+  const char *wrapper_flavor() const override
+  {
+    return CLAP_WRAPPER_HOST_FLAVOR_AUV2;
+  }
+  const char *underlying_host_name() const override
+  {
+    return _underlying_hostname.empty() ? nullptr : _underlying_hostname.c_str();
   }
 
   const char *host_get_name() override
@@ -830,11 +873,15 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // buffer sizes).
   bool applyConfigurationFromBusFormats();
 
-  // Returns false when the plugin rejects the host-chosen bus formats; the
+  // Returns false when the plugin rejects the bus formats or fails to start;
   // caller must treat that as a failed initialization.
   bool activateCLAP();
   void deactivateCLAP();
-  // parameter-only round trip on a throwaway process adapter, for when no render
+  // the process adapter used while the CLAP is deactivated: SetParameter queues
+  // the host's values on it and flushParameters() delivers them. Built on first
+  // use; call under _processLock. Null when the plugin has no params extension.
+  Clap::AUv2::ProcessAdapter *ensureFlushAdapter();
+  // parameter-only round trip on the deactivated-case adapter, for when no render
   // is running to carry the events. Only legal while the CLAP is deactivated.
   void flushParameters();
   // the AU-level half of the teardown, which an internal restart must not do
@@ -844,8 +891,13 @@ class WrapAsAUV2 : public ausdk::AUBase,
     return _isBypassed;
   }
   void SetBypassEffect(bool bypass);
+  // passes kAudioUnitProperty_OfflineRender on through clap.render
+  void applyRenderMode();
 
   // --------------- internals
+
+  /// Shares the SDK's non-realtime entry lock with idle callbacks and the Cocoa editor.
+  std::shared_ptr<ausdk::AUMutex> _mainThreadMutex = std::make_shared<ausdk::AUMutex>();
 
   // the wrapped CLAP:
   std::string _clapname;
@@ -857,10 +909,20 @@ class WrapAsAUV2 : public ausdk::AUBase,
   std::shared_ptr<Clap::Plugin> _plugin = nullptr;
 
   std::unique_ptr<Clap::AUv2::ProcessAdapter> _processAdapter;
-  // Only for the deactivated-plugin flush, where _processAdapter does not
-  // exist. Lives across flushes so gestures pair up; see flushParameters().
+  // Only while the plugin is deactivated, where _processAdapter does not exist:
+  // SetParameter queues the host's values on it (a host sets bypass and
+  // parameters on a unit before it calls Initialize), and the idle flush or
+  // activateCLAP() -- whichever comes first -- delivers them. Lives across
+  // flushes so gestures pair up; see ensureFlushAdapter().
   std::unique_ptr<Clap::AUv2::ProcessAdapter> _flushAdapter;
   std::atomic<bool> _initialized = false;
+  // Whether clap_plugin.activate() succeeded and has not been matched by a
+  // deactivate() yet -- not the same fact as _initialized, which also goes
+  // false while the AU keeps running but nothing may enter the plugin. Main
+  // thread only (activateCLAP()/deactivateCLAP()).
+  bool _clapActive = false;
+  /// Whether CLAP processing started and requires a matching stop notification.
+  bool _clapProcessing = false;
 
   // some info about the wrapped clap
   // audio-port layout captured at PostConstructor. Scanning the CLAP
@@ -920,6 +982,7 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // std::vector<clap_note_port_info_t> _midi_outports_info;
 
   std::string _hostname = "CLAP-as-AUv2";
+  std::string _underlying_hostname;
 
 #ifdef DUAL_SCHEDULING_ENABLED
   bool _midi_dualscheduling_mode = false;
@@ -938,7 +1001,24 @@ class WrapAsAUV2 : public ausdk::AUBase,
   clap_id _bypassParamID = CLAP_INVALID_ID;
   bool _isBypassed = false;
 
-  CFStringRef _current_program_name = 0;
+  // kAudioUnitProperty_OfflineRender, which a host sets around a faster than real time bounce
+  bool _offlineRender = false;
+
+  // Set when the bypass parameter moved from the plugin's side of the wrapper
+  // - a value the plugin emitted, or a host write of the parameter rather than
+  // of the property - and drained by onIdle(), which fires the property change
+  // for it. Deferred because both of those arrive on the audio thread, and
+  // PropertyChanged() runs the host's listeners synchronously; the preset-list
+  // and mark-dirty flags below take the same route for the same reason.
+  std::atomic_bool _bypassChanged{false};
+
+  // The bypass parameter and kAudioUnitProperty_BypassEffect are one control
+  // with two faces, and this is what keeps them in step: give it whatever a
+  // parameter value says and it records the change for onIdle() to announce.
+  // Audio-thread safe. Does nothing when the value did not change, which is
+  // what keeps SetBypassEffect() - which sets _isBypassed itself before
+  // writing the parameter - from announcing the host's own write back to it.
+  void noteBypassParameterValue(clap_id id, double value);
 
   // ------------- for the MIDI output
   AUMIDIOutputCallbackStruct _midioutput_hostcallback = {nullptr, nullptr};
@@ -952,6 +1032,9 @@ class WrapAsAUV2 : public ausdk::AUBase,
   std::vector<AUMIDIEventListBlock> _retiredEventListBlocks;
   MIDIProtocolID _host_midi_protocol = kMIDIProtocol_1_0;
 #endif
+
+  // ARA: the instance may be bound to a document controller only once
+  bool _araBound = false;
 
   std::atomic_bool _requestUICallback = false;
   // ---- clap.preset-load, published as AU factory presets ----
@@ -977,8 +1060,22 @@ class WrapAsAUV2 : public ausdk::AUBase,
   // are at most two generations (empty, then crawled), so nothing accumulates.
   mutable std::vector<CFStringRef> _presetNameStrings;
 
+  // Set by gui_request_resize() when it is called off the main thread, serviced
+  // in onIdle(): width in the high 16 bits, height in the low ones, 0 when
+  // nothing is pending.
+  std::atomic<uint32_t> _requestedUISize = 0;
+
   // set by mark_dirty(), serviced in onIdle()
   std::atomic_bool _requestMarkDirty = false;
+  // Parameter gestures the plugin has begun and not ended yet: counted in
+  // onBeginEdit()/onEndEdit(), which run on the audio thread as well as the
+  // main one. onIdle() holds a mark_dirty() back while this is not zero, but
+  // not for longer than kMaxMarkDirtyHold, so an end the plugin never sends
+  // cannot keep the host from ever hearing of the change.
+  std::atomic<int32_t> _openGestures = 0;
+  static constexpr std::chrono::seconds kMaxMarkDirtyHold{5};
+  // main thread: when onIdle() first held the pending mark_dirty() back
+  std::optional<std::chrono::steady_clock::time_point> _markDirtyHeldSince;
   std::atomic_bool _requestRestart = false;
   // set by request_process(), serviced in onIdle()
   std::atomic_bool _requestProcess = false;

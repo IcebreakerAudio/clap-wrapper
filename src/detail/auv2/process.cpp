@@ -232,6 +232,24 @@ void ProcessAdapter::flush()
   for (size_t i = 0; i < kept; ++i) _eventindices.emplace_back(i);
 }
 
+void ProcessAdapter::reset()
+{
+  // Keep gesture boundaries so a reset cannot leave an earlier gesture open.
+  _events.erase(std::remove_if(_events.begin(), _events.end(),
+                               [](const auto &event)
+                               {
+                                 const auto type = event.header.type;
+                                 return !isParameterEvent(type) &&
+                                        type != CLAP_EVENT_PARAM_GESTURE_BEGIN &&
+                                        type != CLAP_EVENT_PARAM_GESTURE_END;
+                               }),
+                _events.end());
+  _eventindices.clear();
+  for (size_t i = 0; i < _events.size(); ++i) _eventindices.emplace_back(i);
+  _activeNotes.clear();
+  _sysexBuffers.reset();
+}
+
 void ProcessAdapter::process(ProcessData &data)
 {
   // CLAP requires event times within [0, frames_count); a host stamping
@@ -259,9 +277,10 @@ void ProcessAdapter::process(ProcessData &data)
     _transport.flags |= data._isRecording ? CLAP_TRANSPORT_IS_RECORDING : 0;
     // CLAP_TRANSPORT_IS_RECORDING can not be retrieved from this data block
     _transport.flags |= data._isLooping ? CLAP_TRANSPORT_IS_LOOP_ACTIVE : 0;
-    // CLAP_TRANSPORT_IS_RECORDING can not be retrieved from the AudioUnit API
-    _transport.loop_end_beats = data._cycleStart;
-    _transport.loop_end_beats = data._cycleEnd;
+    // the cycle comes from the host in beats, which clap_beattime counts in
+    // CLAP_BEATTIME_FACTOR units, not in whole beats
+    _transport.loop_start_beats = doubleToBeatTime(data._cycleStart);
+    _transport.loop_end_beats = doubleToBeatTime(data._cycleEnd);
 
     _transport.song_pos_seconds = doubleToSecTime(data._currentSongPosInSeconds);
     _transport.flags |= CLAP_TRANSPORT_HAS_SECONDS_TIMELINE;
@@ -273,11 +292,9 @@ void ProcessAdapter::process(ProcessData &data)
       _transport.tempo = data._tempo;
       _transport.flags |= CLAP_TRANSPORT_HAS_TEMPO;
     }
-    if (data._beat)
-    {
-      _transport.song_pos_beats = doubleToBeatTime(data._beat);
-      _transport.flags |= CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
-    }
+
+    _transport.song_pos_beats = doubleToBeatTime(data._beat);
+    _transport.flags |= CLAP_TRANSPORT_HAS_BEATS_TIMELINE;
   }
   if (data._AUmusicalTimeValid)
   {
@@ -292,7 +309,9 @@ void ProcessAdapter::process(ProcessData &data)
     for (uint32_t i = 0; i < _numInputs; ++i)
     {
       auto &m = static_cast<ausdk::AUInputElement &>(*_audioInputScope->SafeGetElement(i));
-      if (m.PullInput(data.flags, data.timestamp, i, data.numSamples) == noErr)
+      // Silence reported by one input must not describe another input or the plugin output.
+      auto inputFlags = data.flags & ~kAudioUnitRenderAction_OutputIsSilence;
+      if (m.PullInput(inputFlags, data.timestamp, i, data.numSamples) == noErr)
       {
         AudioBufferList &myInBuffers = m.GetBufferList();
         auto num = myInBuffers.mNumberBuffers;
@@ -352,7 +371,6 @@ void ProcessAdapter::process(ProcessData &data)
 #endif
 
   _plugin->process(_plugin, &_processData);
-
   processOutputEvents();
 
   // clean up and prepare the events for the next cycle
@@ -851,5 +869,56 @@ void ProcessAdapter::addParameterEvent(const clap_param_info_t &info, double val
 
   this->_eventindices.emplace_back(this->_events.size());
   this->_events.emplace_back(n);
+}
+
+// Moves the queued parameter events onto another adapter. This exists for one
+// moment: deactivateCLAP() drops the process adapter, and anything the host set
+// since the last render or flush is still sitting in it. Those values are as
+// real as any other -- a host that sets a parameter and then deactivates the
+// unit (a restart, a format change, a project close-and-reopen) has been told
+// nothing went wrong -- so they move to the adapter the deactivated state
+// flushes from rather than dying with this one.
+//
+// Only parameter events move. Everything else queued here belongs to a render
+// that is not going to happen now, and a flush may not carry it anyway.
+//
+// The offsets go with the block they were offsets into, and dropping them is
+// not tidiness: sortEventIndices() sorts on time first, and only breaks ties on
+// the insertion index. Left as they were, an event stamped into some earlier
+// block would sort *after* a value the deactivated state queues later at time
+// 0 -- the stale value applied last, which is the inversion this transfer
+// exists to avoid. At 0 they all tie, and the tiebreak then orders them the way
+// they arrived: these first, anything queued afterwards over the top.
+//
+// Order follows position in _events, because flush() rebuilds _eventindices
+// over it before sorting. Keeping the index list in step here is for a
+// process() that never comes on the adapter these are going to.
+size_t ProcessAdapter::transferPendingParametersTo(ProcessAdapter &other)
+{
+  if (&other == this) return 0;
+
+  size_t moved = 0;
+  size_t kept = 0;
+  for (size_t i = 0; i < _events.size(); ++i)
+  {
+    if (isParameterEvent(_events[i].header.type))
+    {
+      clap_multi_event_t n = _events[i];
+      n.header.time = 0;
+      other._eventindices.emplace_back(other._events.size());
+      other._events.emplace_back(n);
+      ++moved;
+    }
+    else
+    {
+      _events[kept++] = _events[i];
+    }
+  }
+
+  _events.resize(kept);
+  _eventindices.clear();
+  for (size_t i = 0; i < kept; ++i) _eventindices.emplace_back(i);
+
+  return moved;
 }
 }  // namespace Clap::AUv2
