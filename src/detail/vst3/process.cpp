@@ -167,7 +167,7 @@ void ProcessAdapter::flush(
     for (auto &[tag, value] : pendingParamChanges)
     {
       auto param = (Vst3Parameter *)parameters->getParameter(tag);
-      if (!param || param->isMidi) continue;
+      if (!param || param->isWrapperOwned()) continue;
 
       clap_multi_event_t n;
       n.param.header.type = CLAP_EVENT_PARAM_VALUE;

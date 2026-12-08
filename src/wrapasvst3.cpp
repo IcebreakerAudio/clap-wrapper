@@ -917,7 +917,11 @@ tresult PLUGIN_API ClapAsVst3::setParamNormalized(Vst::ParamID tag, Vst::ParamVa
   std::lock_guard<std::recursive_mutex> mainThreadGuard(_mainThreadLock);
 
   auto result = SingleComponentEffect::setParamNormalized(tag, value);
-  if (result == kResultTrue)
+
+  // The preset selector and the MIDI controller parameters are invented by the wrapper and have no
+  // CLAP counterpart, so they are never queued for the plugin. \see Vst3Parameter::isWrapperOwned()
+  auto param = (Vst3Parameter *)parameters.getParameter(tag);
+  if (result == kResultTrue && param && !param->isWrapperOwned())
   {
     // _gesturedparameters is also mutated by process() on the audio thread, so read it under the same
     // lock that serializes against that, rather than risk a torn read here.
